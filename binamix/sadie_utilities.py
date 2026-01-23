@@ -4,6 +4,7 @@ import os
 import numpy as np
 import binamix.surround_utilities as surround
 from scipy.spatial import Delaunay
+from scipy.signal import oaconvolve
 import matplotlib.pyplot as plot
 
 script_dir = os.path.dirname(os.path.abspath(__file__))
@@ -589,6 +590,145 @@ def generate_sadie_ir(subject_id, sample_rate, ir_type, speaker_layout, azimuth,
     return ir
 
 
+def vbap_3d(pan_az_el, spk1_az_el, spk2_az_el, spk3_az_el, degrees=True):
+    def azel_to_unit(az, el):
+        if degrees:
+            az = np.deg2rad(az)
+            el = np.deg2rad(el)
+        ce = np.cos(el)
+        return np.array([ce * np.cos(az), ce * np.sin(az), np.sin(el)], dtype=float)
+
+    p  = azel_to_unit(*pan_az_el)
+    s1 = azel_to_unit(*spk1_az_el)
+    s2 = azel_to_unit(*spk2_az_el)
+    s3 = azel_to_unit(*spk3_az_el)
+
+    M = np.column_stack((s1, s2, s3))  # 3x3
+
+    # Solve M g = p
+    try:
+        g = np.linalg.solve(M, p)
+    except np.linalg.LinAlgError:
+        return np.array([0.0, 0.0, 0.0])
+
+    # Clamp negatives (safety; ideally triangle selection avoids this)
+    g = np.maximum(g, 0.0)
+
+    # Constant power normalization
+    norm = np.linalg.norm(g)
+    if norm > 1e-12:
+        g /= norm
+
+    return g
+
+
+def vbap_2d(pan_az_el, spk1_az_el, spk2_az_el, degrees=True):
+    def azel_to_unit_xy(az, el):
+        if degrees:
+            az = np.deg2rad(az)
+            # el is intentionally ignored in 2D
+        return np.array([np.cos(az), np.sin(az)], dtype=float)
+
+    p  = azel_to_unit_xy(*pan_az_el)
+    s1 = azel_to_unit_xy(*spk1_az_el)
+    s2 = azel_to_unit_xy(*spk2_az_el)
+
+    M = np.column_stack((s1, s2))  # 2x2
+
+    # Solve M g = p
+    try:
+        g = np.linalg.solve(M, p)
+    except np.linalg.LinAlgError:
+        return np.array([0.0, 0.0])
+
+    # Clamp negatives (safety; ideally pair selection avoids this)
+    g = np.maximum(g, 0.0)
+
+    # Constant power normalization
+    norm = np.linalg.norm(g)
+    if norm > 1e-12:
+        g /= norm
+    else:
+        return np.array([0.0, 0.0])
+
+    return g
+
+
+def generate_surround_channel_gains(azimuth, elevation, speaker_layout, verbose=True):
+
+    # Check speaker layout validity
+    if speaker_layout not in surround.supported_layouts():
+        raise ValueError("Unsupported Speaker Layout")
+
+    # Get channel angles for the specified speaker layout (will include LFE at 0 degrees - channel 3)
+    channels = surround.get_channel_angles(speaker_layout)
+
+    # Extract channel angles
+    available_angles = [(channel.azi, channel.ele) for channel in channels]
+    # print("Channel Angles:", available_angles)
+
+    
+    # Check if the speaker layout has elevation speakers - if not, set elevation to 0
+    if not has_elevation_speakers(speaker_layout):
+        elevation = 0
+        if verbose:
+            print("Destination speaker layout has no elevation speakers. Setting elevation to 0")
+
+        bounding_points = get_planar_neighbours(available_angles, azimuth, elevation, verbose=False)
+        bounding_points = bounding_points[:-1]  # remove the duplicate point used for other functions
+        if verbose:
+            print("Bounding points shape:", bounding_points)
+
+        gains = vbap_2d((azimuth, elevation), bounding_points[0], bounding_points[1], degrees=True)
+
+        if verbose:
+            print("VBAP Gains:", gains)   
+
+    else:
+        # Get 3 bounding channel angles for desired pan location
+        bounding_points = delaunay_triangulation(available_angles, azimuth, elevation, speaker_layout, plots=False)
+        if verbose:
+            print("Bounding Speaker Angles:", bounding_points)
+
+         # Calculate VBAP gains
+        gains = vbap_3d((azimuth, elevation), bounding_points[0], bounding_points[1], bounding_points[2], degrees=True)
+        if verbose:
+            print("VBAP Gains:", gains)
+        
+    
+
+    # for each angle in bounding points, find the corresponding speakerchannel index
+    channel_indices = []
+    for point in bounding_points:
+        index = next((i for i, channel in enumerate(channels) if (channel.azi, channel.ele) == point), None)
+        if index is not None:
+            channel_indices.append(index)
+
+    if verbose:
+        print("Channel Indices:", channel_indices)
+    # Print channel names
+    channel_names = [channels[i].name for i in channel_indices]
+    if verbose:
+        print("Channel Names:", channel_names)
+
+    # Create channel weights
+    channel_gains = np.zeros(len(channels))
+    channel_gains[channel_indices] = gains
+
+    # print("Channel Gain Array:", np.array2string(channel_gains, formatter={'float_kind':lambda x: f"{x:.2f}"}))
+    # Print all channel names highlighting the ones from bounding, including channel number and gain
+    if verbose:
+        print("Channel Gain Array:")
+        for i, channel in enumerate(channels):
+            gain = float(channel_gains[i]) if i < len(channel_gains) else 0.0
+        
+            if i in channel_indices:
+                print(f"  * [{i}] {channel.name}: {gain:.2f}")
+            else:
+                print(f"    [{i}] {channel.name}: {gain:.2f}")
+
+    return channel_gains
+
 
 
 # Function to calculate Delaunay triangulation for a given set of points on a 2D plane
@@ -764,8 +904,6 @@ def mix_tracks_binaural(tracks, subject_id, sample_rate, ir_type, speaker_layout
     else:
         raise ValueError("Invalid reverb type. Choose from 1, 2, 3, or 4")
     
-     
-
     ir_length = len(reverb_ir)-1
 
     print("Rendering Mix...")
@@ -777,7 +915,7 @@ def mix_tracks_binaural(tracks, subject_id, sample_rate, ir_type, speaker_layout
             
             if track.reverb != 0:
                 print("Adding Reverb (",track.reverb,") to ",track.name)
-                reverb = np.convolve(track.audio, reverb_ir)
+                reverb = oaconvolve(track.audio, reverb_ir, mode='full')
 
                 first_source = (reverb * track.reverb) + (np.pad(track.audio,(0, ir_length), 'constant') * (1-track.reverb))
             else:
@@ -790,7 +928,7 @@ def mix_tracks_binaural(tracks, subject_id, sample_rate, ir_type, speaker_layout
             
             if track.reverb != 0:
                 print("Adding Reverb (",track.reverb,") to ",track.name)
-                reverb = np.convolve(track.audio, reverb_ir)
+                reverb = oaconvolve(track.audio, reverb_ir, mode='full')
 
                 next_source = (reverb * track.reverb) + (np.pad(track.audio,(0, ir_length), 'constant') * (1-track.reverb))
             else:
@@ -801,6 +939,132 @@ def mix_tracks_binaural(tracks, subject_id, sample_rate, ir_type, speaker_layout
             output += next_source
 
     return output
+
+def mix_tracks_surround(tracks, sample_rate, speaker_layout, reverb_type='1', verbose = False, plots=False):
+    # Render the mix for a given tracks object, subject, IR type and speaker layout
+
+    # Check if tracks is not an array
+    if not isinstance(tracks, list):
+        raise ValueError("Tracks must be an array of TrackObjects as defined in the TrackObject class in sadie_utilities.py")
+    # If it is an array, check if each element is a track object
+    for track in tracks:
+        if not isinstance(track, TrackObject):
+            raise ValueError("Each element in the tracks array must be a TrackObject as defined in the TrackObject class in sadie_utilities.py")
+
+    # Check if all tracks have the same dimensions
+    track_lengths = [len(track.audio) for track in tracks]
+    if not all(length == track_lengths[0] for length in track_lengths):
+        raise ValueError("All tracks must have the same length")
+    
+    # Check if all tracks have azimuth and elevation
+    for track in tracks:
+        if track.azimuth is None or track.elevation is None:
+            raise ValueError("All tracks must have azimuth and elevation specified")
+
+    # load reverb IR
+    if reverb_type == '1':
+        reverb_ir, sr = librosa.load(os.path.join(reverb_base_path, "lecture_theatre.wav"), sr=sample_rate, mono=True)
+    elif reverb_type == '2':
+        reverb_ir, sr = librosa.load(os.path.join(reverb_base_path, "office.wav"), sr=sample_rate, mono=True)
+    elif reverb_type == '3':
+        reverb_ir, sr = librosa.load(os.path.join(reverb_base_path, "small_room.wav"), sr=sample_rate, mono=True)
+    elif reverb_type == '4':
+        reverb_ir, sr = librosa.load(os.path.join(reverb_base_path, "meeting_room.wav"), sr=sample_rate, mono=True)
+    else:
+        raise ValueError("Invalid reverb type. Choose from 1, 2, 3, or 4")
+    
+    # # Create array of tracks with reverb and level applied according the tracks object mix params
+    
+    ir_length = len(reverb_ir)-1
+
+    if verbose:
+        print(f"\nGenerating ({speaker_layout}) Surround Mix...")
+
+    # Assume all tracks have same length
+    output_length = len(tracks[0].audio) + ir_length
+
+    # Preallocate 2D array: shape = (num_tracks, output_length)
+    processed_tracks = np.zeros((len(tracks), output_length), dtype=np.float32)
+
+    for i, track in enumerate(tracks):
+
+        if verbose:
+            print("Adding Reverb (", track.reverb, ") and Gain (", track.level, ") to", track.name)
+
+        # Convolve with IR
+        reverb_audio = oaconvolve(track.audio, reverb_ir, mode='full')
+
+        # Pad dry signal
+        dry_audio = np.pad(track.audio, (0, ir_length), 'constant')
+
+        # Mix dry/wet and apply level
+        processed_track = (reverb_audio * track.reverb + dry_audio * (1 - track.reverb)) * track.level
+
+        # Store in matrix
+        processed_tracks[i, :] = processed_track
+
+    # Get surround channel gains for each track
+
+    if verbose:
+        print(f"\nCalculating surround channel gains for each track azimuth and elevation using VBAP...")
+
+    channel_gains = []
+
+    for track in tracks:
+        gains = generate_surround_channel_gains(track.azimuth, track.elevation, speaker_layout, verbose=False)
+        channel_gains.append(gains)
+
+    if verbose:
+        print(f"\nSurround channel gains for each track in presentation order:")
+
+    # Get channel names from the surround layout for column headers
+    channel_spec = surround.get_channel_angles(speaker_layout)
+    channel_names = [ch.name for ch in channel_spec]
+
+    if verbose:
+        # Print header row
+        header_cols = ["Track", "Azi", "Ele"] + channel_names
+        header = "\t".join(header_cols)
+        underline = "\t".join("-" * len(col) for col in header_cols)
+        print(header)
+        print(underline)
+
+        # Print each track's gains aligned with the headers
+        for i, gain in enumerate(channel_gains):
+            gain_list = np.asarray(gain).tolist()
+            formatted_gains = "\t".join(f"{g:.2f}" for g in gain_list)
+            print(f"{i+1}\t{tracks[i].azimuth}\t{tracks[i].elevation}\t{formatted_gains}")
+
+    # Convert channel_gains to numpy array with 2 decimal float accuracy
+    channel_gains = np.array(channel_gains).astype(np.float32)
+    channel_gains = np.round(channel_gains, 2)
+
+    # Compute surround channels
+    surround_channels = np.matmul(channel_gains.T, processed_tracks)
+
+    if verbose:
+        print(f"\nSurround Mix Completed: {speaker_layout} - ({surround_channels.shape[0]} channels)")
+
+    # plot all surround channels in subplots with channel names
+    if plots:
+        num_channels = surround_channels.shape[0]
+        fig, axs = plot.subplots(num_channels, 1, figsize=(10, 2 * num_channels))
+        for i, ax in enumerate(axs):
+            ax.plot(surround_channels[i, :])
+
+            # if sum of channel is 0, color plot lines red
+            if np.sum(surround_channels[i, :]) == 0:
+                ax.lines[0].set_color('red')
+
+            ax.set_xlim([0, surround_channels.shape[1]])
+            # ax.set_title(channel_names[i])
+            # ax.set_xlabel("Time")
+            ax.set_ylabel(channel_names[i])
+            ax.set_ylim([-1, 1])
+        plot.tight_layout()
+        plot.show()
+
+    return surround_channels, channel_gains
 
 def mix_tracks_stereo(tracks, sample_rate, reverb_type='1'):
     # Render the mix for a given tracks object, subject, IR type and speaker layout
@@ -847,7 +1111,7 @@ def mix_tracks_stereo(tracks, sample_rate, reverb_type='1'):
             
             if track.reverb != 0:
                 print("Adding Reverb (",track.reverb,") to ",track.name)
-                reverb = np.convolve(track.audio, reverb_ir)
+                reverb = oaconvolve(track.audio, reverb_ir, mode='full')
 
                 first_source = (reverb * track.reverb) + (np.pad(track.audio,(0, ir_length), 'constant') * (1-track.reverb))
             else:
@@ -862,7 +1126,7 @@ def mix_tracks_stereo(tracks, sample_rate, reverb_type='1'):
             
             if track.reverb != 0:
                 print("Adding Reverb (",track.reverb,") to ",track.name)
-                reverb = np.convolve(track.audio, reverb_ir)
+                reverb = oaconvolve(track.audio, reverb_ir, mode='full')
 
                 next_source = (reverb * track.reverb) + (np.pad(track.audio,(0, ir_length), 'constant') * (1-track.reverb))
             else:
@@ -929,3 +1193,8 @@ class TrackObject:
         return (f"Track Name={self.name}, Azimuth={self.azimuth}°, "
                 f"Elevation={self.elevation}°, Pan={self.pan}°, "
                 f"Level={self.level}, Reverb={self.reverb}")
+
+
+
+
+

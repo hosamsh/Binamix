@@ -47,6 +47,7 @@ You can read the paper here: [arXiv:2505.01369](https://arxiv.org/abs/2505.01369
         - [render_source](#render_source) (audio_input, subject_id, sample_rate, ir_type, speaker_layout, azimuth, elevation, mode="auto")
         - [generate_sadie_ir](#generate_sadie_ir) (subject_id, sample_rate, ir_type, speaker_layout, azimuth, elevation, mode="auto", verbose=True)
         - [mix_tracks_binaural](#mix_tracks_binaural) (tracks, subject_id, sample_rate, ir_type, speaker_layout, mode="auto", reverb_type = "1")
+        - [mix_tracks_surround](#mix_tracks_surround) (tracks, sample_rate, speaker_layout, reverb_type = "1", verbose=False, plots=False)
         - [mix_tracks_stereo](#mix_tracks_stereo) (tracks, sample_rate, reverb_type = "1")
         - [render_surround_to_binaural](#render_surround_to_binaural) (surround_container, sr, subject_id, ir_type, input_layout, render_layout, mode="auto")
         - [surround.supported_layouts](#surroundsupported_layouts)
@@ -62,6 +63,9 @@ You can read the paper here: [arXiv:2505.01369](https://arxiv.org/abs/2505.01369
         - [has_elevation_speakers](#has_elevation_speakers) (speaker_layout)
         - [get_elevation_range](#get_elevation_range) (available_angles)
         - [get_planar_neighbours](#get_planar_neighbours) (available_angles, azimuth, elevation, verbose=True)
+        - [generate_surround_channel_gains](#generate_surround_channel_gains) (azimuth, elevation, speaker_layout, verbose=True)
+        - [vbap_3d](#vbap_3d) (pan_az_el, spk1_az_el, spk2_az_el, spk3_az_el, degrees=True)
+        - [vbap_2d](#vbap_2d) (pan_az_el, spk1_az_el, spk2_az_el, degrees=True)
         - [spherical_to_cartesian](#spherical_to_cartesian) (azimuth, elevation)
         - [cartesian_to_spherical](#cartesian_to_spherical) (x, y, z)
         - [construct_wav_filename](#construct_wav_filename) (azimuth, elevation)
@@ -103,6 +107,7 @@ You can read the paper here: [arXiv:2505.01369](https://arxiv.org/abs/2505.01369
 The following scripts demonstrate how to use the library for various tasks and might serve as a useful template for your own projects:
 
 - [binaural_mixer_example.py](examples/binaural_mixer_example.py) - Basic example of binaural mixing with 4 tracks.
+- [surround_mixer_example.py](examples/surround_mixer_example.py) - Basic example of surround mixing with 4 tracks.
 - [render_surround_encoded_wav_example.py](examples/render_surround_encoded_wav_example.py) - Example of rendering a multichannel surround mix to binaural.
 - [stereo_mixer_example.py](examples/stereo_mixer_example.py) - Basic example of stereo mixing with 4 tracks.
 - [mix_for_all_speaker_layouts_example.py](examples/mix_for_all_speaker_layouts_example.py) - Render a single mix for all available speaker layouts.
@@ -211,6 +216,30 @@ ir = generate_sadie_ir('H6', 96000, 'HRIR', '5.1', 50.0, 25.0, mode="auto", verb
 **Usage Example**:
 ```python
 mixed_output = mix_tracks_binaural(tracks, 'H3', 44000, 'HRIR', 'none', mode="auto", reverb_type = "1")
+```
+
+<br>
+
+## mix_tracks_surround
+```mix_tracks_surround(tracks, sample_rate, speaker_layout, reverb_type = "1", verbose=False, plots=False)```
+
+**Description**: Mixes multiple audio tracks to a multichannel surround bus using VBAP-derived per-channel gains for a specified speaker layout. Each track can include dry/wet reverb and level; the function computes channel gains from the track azimuth/elevation and sums tracks into layout channels.
+
+**Parameters**:
+- `tracks` (list): List of [TrackObjects](#trackobject-class) with `azimuth`, `elevation`, `level`, `reverb`, and `audio` set.
+- `sample_rate` (int): Sampling rate.
+- `speaker_layout` (str): Output surround layout (e.g., '5.1', '7.1', '7.1.4').
+- `reverb_type` (str): Reverb IR to use. Options: "1" (Theatre), "2" (Office), "3" (Small Room), "4" (Meeting Room). Default "1".
+- `verbose` (bool): Print detailed information. Default False.
+- `plots` (bool): Plot per-channel waveforms. Default False.
+
+**Returns**:
+- `surround_channels` (numpy array): Shape `(num_channels, num_samples)` in presentation order for the chosen layout.
+- `channel_gains` (numpy array): Track-to-channel gain matrix used for the mix.
+
+**Usage Example**:
+```python
+surround_out, gains = mix_tracks_surround(tracks, 48000, '7.1.4', reverb_type="1", verbose=True)
 ```
 
 <br>
@@ -565,6 +594,67 @@ print(neighbours)  # Output: List of planar neighbours.
 
 [Back Table of Contents](#table-of-contents)
 
+## generate_surround_channel_gains
+```generate_surround_channel_gains(azimuth, elevation, speaker_layout, verbose=True)```
+
+**Description**: Computes per-channel VBAP gains for a target azimuth/elevation given a surround layout. Uses planar neighbours for 2D layouts and Delaunay-based 3D bounding triangles for layouts with elevation speakers.
+
+**Parameters**:
+- `azimuth` (float): Target azimuth angle in degrees.
+- `elevation` (float): Target elevation angle in degrees.
+- `speaker_layout` (str): Surround layout (e.g., '5.1', '7.1.4').
+- `verbose` (bool): Print details of bounding points and gains. Default True.
+
+**Usage Example**:
+```python
+gains = generate_surround_channel_gains(45.0, 0.0, '5.1', verbose=False)
+print(gains)  # Output: Per-channel gain vector in presentation order.
+```
+
+<br>
+
+[Back Table of Contents](#table-of-contents)
+
+## vbap_3d
+```vbap_3d(pan_az_el, spk1_az_el, spk2_az_el, spk3_az_el, degrees=True)```
+
+**Description**: 3D Vector-Base Amplitude Panning solver. Returns constant-power-normalized gains for a 3-speaker set that spans the desired pan direction.
+
+**Parameters**:
+- `pan_az_el` (tuple): `(azimuth, elevation)` of desired direction.
+- `spk1_az_el`, `spk2_az_el`, `spk3_az_el` (tuple): Speaker directions `(azimuth, elevation)`.
+- `degrees` (bool): If True, interpret angles in degrees; otherwise radians. Default True.
+
+**Usage Example**:
+```python
+g = vbap_3d((30.0, 20.0), (0.0, 0.0), (60.0, 0.0), (30.0, 30.0))
+print(g)  # Output: [g1, g2, g3]
+```
+
+<br>
+
+[Back Table of Contents](#table-of-contents)
+
+## vbap_2d
+```vbap_2d(pan_az_el, spk1_az_el, spk2_az_el, degrees=True)```
+
+**Description**: 2D Vector-Base Amplitude Panning solver for planar layouts. Returns constant-power-normalized gains for a 2-speaker pair.
+
+**Parameters**:
+- `pan_az_el` (tuple): `(azimuth, elevation)` of desired direction (elevation ignored in 2D).
+- `spk1_az_el`, `spk2_az_el` (tuple): Speaker directions `(azimuth, elevation)`; elevation ignored.
+- `degrees` (bool): If True, interpret angles in degrees; otherwise radians. Default True.
+
+**Usage Example**:
+```python
+g = vbap_2d((30.0, 0.0), (0.0, 0.0), (60.0, 0.0))
+print(g)  # Output: [g1, g2]
+```
+
+<br>
+
+[Back Table of Contents](#table-of-contents)
+
 ## pan_source
 ```pan_source(pan, input_file)```
 
@@ -774,4 +864,3 @@ if layout == '7.1':
 
 see [TrackObject](#trackobject-class) class for details.
 .
-
