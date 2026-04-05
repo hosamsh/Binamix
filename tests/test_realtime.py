@@ -143,6 +143,10 @@ def _make_mock_renderer(block_size=480, crossfade_ms=20.0):
     """
     Build a RealtimeBinauralRenderer but monkey-patch the IR provider so it
     returns synthetic IRs without hitting disk.
+
+    By default all angles are considered "cached" (simulating a fully
+    pre-warmed provider).  Pass ``cached_angles`` as an explicit set of
+    quantised (az, el) pairs to simulate partial cache population.
     """
     renderer = RealtimeBinauralRenderer.__new__(RealtimeBinauralRenderer)
     renderer.subject_id = "MOCK"
@@ -159,17 +163,34 @@ def _make_mock_renderer(block_size=480, crossfade_ms=20.0):
         def __init__(self):
             self._az_res = 5.0
             self._el_res = 5.0
+            # None = all angles cached (no restrictions);
+            # set  = only these specific (az_q, el_q) pairs are considered cached
+            self._cached_angles = None
+
+        def set_cached_angles(self, angles):
+            """Restrict which angles are treated as cached (None = all cached)."""
+            self._cached_angles = angles
 
         def _quantise(self, az, el):
             az_q = round(az / self._az_res) * self._az_res % 360.0
             el_q = round(el / self._el_res) * self._el_res
             return float(az_q), float(el_q)
 
-        def get_ir(self, az, el):
-            # Return a unit-impulse HRIR (no actual HRIR data needed)
+        def _make_ir(self):
             ir = np.zeros(256, dtype=np.float32)
             ir[0] = 0.5
             return ir.copy(), ir.copy()
+
+        def get_ir_cached(self, az, el):
+            """Audio-callback-safe: returns None on cache miss, no disk I/O."""
+            az_q, el_q = self._quantise(az, el)
+            if self._cached_angles is not None and (az_q, el_q) not in self._cached_angles:
+                return None
+            return self._make_ir()
+
+        def get_ir(self, az, el):
+            """Off-thread build path (may do I/O in real code)."""
+            return self._make_ir()
 
         def preload(self, az, el):
             pass
@@ -239,30 +260,74 @@ def test_renderer_ir_length_switch():
     """Switching between IRs of different lengths (HRIR→BRIR) must not crash."""
     block_size = 480
 
-    # Build a renderer with a mock provider that alternates between short and long IRs
     renderer = _make_mock_renderer(block_size=block_size, crossfade_ms=20.0)
 
     ir_short = np.zeros(256, dtype=np.float32); ir_short[0] = 0.5
     ir_long  = np.zeros(14400, dtype=np.float32); ir_long[0] = 0.5
 
     ir_toggle = [False]
-    original_get_ir = renderer._provider.get_ir
 
-    def alternating_get_ir(az, el):
+    def alternating_get_ir_cached(az, el):
         ir_toggle[0] = not ir_toggle[0]
         ir = ir_long if ir_toggle[0] else ir_short
         return ir.copy(), ir.copy()
 
-    renderer._provider.get_ir = alternating_get_ir
+    renderer._provider.get_ir_cached = alternating_get_ir_cached
 
     x = np.ones(block_size, dtype=np.float32) * 0.1
-    # Force many switches between the two IR lengths
     for i in range(30):
         az = float((i * 45) % 360)
         y = renderer.process_block(x, azimuth=az, elevation=0.0)
         assert y.shape == (2, block_size)
         assert not np.any(np.isnan(y)), f"NaN on block {i}"
     print("PASS  test_renderer_ir_length_switch")
+
+
+def test_renderer_cache_miss_first_call_returns_silence():
+    """
+    If no IR is preloaded at all, the first process_block call must return
+    silence (zeros) — never block or raise an exception.
+    """
+    block_size = 480
+    renderer = _make_mock_renderer(block_size=block_size)
+    # Restrict the cache to an empty set → every angle is a cache miss
+    renderer._provider.set_cached_angles(set())
+
+    x = np.ones(block_size, dtype=np.float32) * 0.5
+    y = renderer.process_block(x, azimuth=0.0, elevation=0.0)
+    assert y.shape == (2, block_size), f"Wrong shape on silence: {y.shape}"
+    np.testing.assert_array_equal(y, 0.0, err_msg="Expected silence on cache miss")
+    print("PASS  test_renderer_cache_miss_first_call_returns_silence")
+
+
+def test_renderer_cache_miss_keeps_current_ir():
+    """
+    When the position changes but the new IR is not cached, the renderer must
+    keep using the current IR (no switch, no exception, no blocking).
+    """
+    block_size = 480
+    renderer = _make_mock_renderer(block_size=block_size)
+
+    # Pre-populate: only az=0 is "cached"
+    renderer._provider.set_cached_angles({(0.0, 0.0)})
+
+    x = np.ones(block_size, dtype=np.float32) * 0.5
+
+    # First block: az=0 is cached → initialises convolvers normally
+    y0 = renderer.process_block(x, azimuth=0.0, elevation=0.0)
+    assert y0.shape == (2, block_size)
+    assert not np.all(y0 == 0.0), "Expected non-silence after cache hit"
+
+    saved_az = renderer._cur_az
+    saved_el = renderer._cur_el
+
+    # Second block: az=90 is NOT cached → must keep current IR
+    y1 = renderer.process_block(x, azimuth=90.0, elevation=0.0)
+    assert y1.shape == (2, block_size)
+    assert renderer._cur_az == saved_az, "Current az must not change on cache miss"
+    assert renderer._cur_el == saved_el, "Current el must not change on cache miss"
+    assert renderer._xfade_len == 0, "No crossfade must be started on cache miss"
+    print("PASS  test_renderer_cache_miss_keeps_current_ir")
 
 
 # ===========================================================================
@@ -282,6 +347,8 @@ if __name__ == "__main__":
         test_renderer_crossfade_no_nan,
         test_renderer_wrong_block_size_raises,
         test_renderer_ir_length_switch,
+        test_renderer_cache_miss_first_call_returns_silence,
+        test_renderer_cache_miss_keeps_current_ir,
     ]
     failed = 0
     for t in tests:

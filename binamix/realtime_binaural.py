@@ -7,15 +7,22 @@ Real-time / streaming binaural renderer built on top of the existing
 Public classes
 --------------
 RealtimeIRProvider
-    Wraps `generate_sadie_ir()` with an LRU cache and an optional
-    quantisation grid so that the audio-callback path never does disk I/O.
+    Wraps ``generate_sadie_ir()`` with an in-memory cache.
+    *Off-thread* callers use ``preload()`` / ``get_ir()`` to populate the
+    cache (disk I/O is allowed there).
+    The *audio-callback* path calls ``get_ir_cached()`` which returns
+    ``None`` instantly on a cache miss — no disk I/O, no blocking.
 
 RealtimeBinauralRenderer
     Stateful block processor:
         y_lr = renderer.process_block(x_mono, azimuth, elevation)
-    Manages two pairs of OverlapSaveConvolvers (left + right) for the
-    "current" and "next" IR, and crossfades between them whenever the
-    position changes — giving click-free head-tracking.
+
+    Rules for the audio-callback path (``process_block``):
+    - IRs are **never** built on demand inside ``process_block``.
+    - On a cache miss the current IR is kept unchanged (no switch, no block).
+    - Silence (zeros) is returned only if no IR has been preloaded at all.
+    - When a cached IR is available for the new position a click-free
+      crossfade is started automatically.
 
 Usage
 -----
@@ -29,14 +36,17 @@ Usage
         block_size=480,
     )
 
-    # Inside your audio loop:
+    # Pre-warm the cache BEFORE starting the audio loop:
+    renderer.preload(0.0, 0.0)      # initial position
+    renderer.preload(45.0, 0.0)     # any other expected positions
+
+    # Inside your audio loop (no disk I/O happens here):
     y_lr = renderer.process_block(x_mono, azimuth=45.0, elevation=0.0)
     # y_lr.shape == (2, 480)
 """
 
 import time
 import numpy as np
-from functools import lru_cache
 from binamix.realtime_convolution import OverlapSaveConvolver
 
 # ---------------------------------------------------------------------------
@@ -125,14 +135,38 @@ class RealtimeIRProvider:
         az = az % 360.0
         return float(az), float(el)
 
+    def get_ir_cached(self, azimuth: float, elevation: float):
+        """
+        Return a cached ``(ir_L, ir_R)`` pair — **never** triggers disk I/O.
+
+        This is the only method that should be called from the audio-callback
+        path.  If the IR for the requested position is not yet in the cache
+        (i.e. ``preload()`` has not been called for it), ``None`` is returned
+        immediately so that the caller can decide how to handle the miss
+        (e.g. keep the current IR, output silence).
+
+        Parameters
+        ----------
+        azimuth, elevation : float
+            Requested position in degrees.
+
+        Returns
+        -------
+        (ir_L, ir_R) : tuple of ndarray or None
+            Cached IR arrays (float32) or ``None`` on cache miss.
+        """
+        az_q, el_q = self._quantise(azimuth, elevation)
+        return self._cache.get((az_q, el_q), None)
+
     def get_ir(self, azimuth: float, elevation: float):
         """
-        Return a cached (ir_L, ir_R) pair for the given position.
+        Return a cached ``(ir_L, ir_R)`` pair, building it if necessary.
 
-        The first call for a given quantised (az, el) triggers a
-        ``generate_sadie_ir()`` call (which may do disk I/O).  Subsequent
-        calls within ``min_rebuild_interval`` seconds return the cached IR
-        instantly.
+        .. warning::
+            This method may perform disk I/O (via ``librosa.load`` inside
+            ``generate_sadie_ir``).  **Do not call it from the audio-callback
+            path.**  Use ``preload()`` (off-thread) to populate the cache,
+            then ``get_ir_cached()`` inside the callback.
 
         Returns
         -------
@@ -332,31 +366,35 @@ class RealtimeBinauralRenderer:
                 f"Expected block of {self.block_size} samples, got {len(x)}"
             )
 
-        # ---- First call: initialise convolvers -----------------------
+        # ---- First call: initialise convolvers from cache only ----------
         if self._cur_L is None:
-            ir_L, ir_R = self._provider.get_ir(azimuth, elevation)
+            cached = self._provider.get_ir_cached(azimuth, elevation)
+            if cached is None:
+                # No IR preloaded yet — output silence; caller must preload first
+                return np.zeros((2, self.block_size), dtype=np.float32)
+            ir_L, ir_R = cached
             self._cur_L, self._cur_R = self._make_convolvers(ir_L, ir_R)
             az_q, el_q = self._provider._quantise(azimuth, elevation)
             self._cur_az, self._cur_el = az_q, el_q
 
-        # ---- IR switch: start a crossfade if position changed --------
+        # ---- IR switch: only if cached; skip silently on cache miss -----
         elif self._position_changed(azimuth, elevation) and self._xfade_len == 0:
-            ir_L, ir_R = self._provider.get_ir(azimuth, elevation)
-            az_q, el_q = self._provider._quantise(azimuth, elevation)
+            cached = self._provider.get_ir_cached(azimuth, elevation)
+            if cached is not None:
+                ir_L, ir_R = cached
+                az_q, el_q = self._provider._quantise(azimuth, elevation)
 
-            # Clone current convolvers to "next" and install new IR
-            self._nxt_L, self._nxt_R = self._make_convolvers(ir_L, ir_R)
-            # Seed the new convolvers with the overlap from the current ones so
-            # they start from the correct audio history.  The overlap buffers may
-            # differ in length when switching between HRIR and BRIR (different FFT
-            # frame sizes), so only copy the tail that fits in both buffers.
-            copy_len = min(len(self._nxt_L._overlap), len(self._cur_L._overlap))
-            self._nxt_L._overlap[-copy_len:] = self._cur_L._overlap[-copy_len:]
-            self._nxt_R._overlap[-copy_len:] = self._cur_R._overlap[-copy_len:]
+                # Build "next" convolvers from the cached IR
+                self._nxt_L, self._nxt_R = self._make_convolvers(ir_L, ir_R)
+                # Seed overlap from current convolvers (size-safe copy)
+                copy_len = min(len(self._nxt_L._overlap), len(self._cur_L._overlap))
+                self._nxt_L._overlap[-copy_len:] = self._cur_L._overlap[-copy_len:]
+                self._nxt_R._overlap[-copy_len:] = self._cur_R._overlap[-copy_len:]
 
-            self._xfade_pos = 0
-            self._xfade_len = self._crossfade_samples
-            self._cur_az, self._cur_el = az_q, el_q
+                self._xfade_pos = 0
+                self._xfade_len = self._crossfade_samples
+                self._cur_az, self._cur_el = az_q, el_q
+            # else: cache miss — keep current IR, do not block
 
         # ---- Process through current convolvers ----------------------
         out_L = self._cur_L.process_block(x)
